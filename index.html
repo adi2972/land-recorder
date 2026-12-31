@@ -163,12 +163,12 @@ const xy=()=>{const p=plan(),r=Geo.resolve(p).pos;return p.points.map(q=>r[q.id]
 const len=d=>S.unit==='ft'?num(d/.3048,1)+' ft':num(d,2)+' m',bear=(a,b)=>Geo.bearing(a,b).toFixed(1)+'°';
 const move=(a,b)=>{const e=b.x-a.x,n=b.y-a.y;return `${len(Math.abs(e))} ${e<0?'west':'east'}, ${len(Math.abs(n))} ${n<0?'south':'north'}`};
 function got(p){fail='';last={lat:p.coords.latitude,lng:p.coords.longitude,acc:Math.max(p.coords.accuracy,.01),t:p.timestamp,at:Date.now()};if(samples&&!samples.some(s=>s.t===last.t))samples.push(last);if(!samples)ready()}
-function bad(e){if(e.code===1)fail='Location is blocked. Allow it for this site in Safari, and turn on Precise Location in iPhone Settings, Privacy, Location Services, Safari Websites.';else if(!last)fail='No GPS fix yet. Move into the open.';if(!samples)ready()}
+function bad(e){if(e.code===1)fail='Location is blocked. In iPhone Settings, Privacy & Security, Location Services, allow Safari Websites (or the browser you are using) and turn on Precise Location. Then tap Record point.';else if(!last)fail='No GPS fix yet. Move into the open.';if(!samples)ready()}
 const ready=()=>{$('msg').textContent=fail||(last?`GPS says it is within ± ${num(last.acc,1)} m here.`:'Waiting for GPS.')};
 const O={enableHighAccuracy:true,maximumAge:0,timeout:15000},geo=navigator.geolocation;
-if(geo&&isSecureContext)geo.watchPosition(got,bad,O);else{fail='This page must be opened from an https address to use GPS.';ready()}
+let wid;const watch=()=>{if(wid!=null)geo.clearWatch(wid);wid=geo.watchPosition(got,bad,O)},able=geo&&isSecureContext;if(able)watch();else{fail='This page must be opened from an https address to use GPS.';ready()}
 // Stand still about 10 seconds; average the readings, weighting the better ones more.
-async function fix(){if(samples)return null;samples=[];$('rec').disabled=$('check').disabled=true;const t0=Date.now();let r=null;
+async function fix(){if(samples||!able)return null;if(fail||!last){fail='';watch()}samples=[];$('rec').disabled=$('check').disabled=true;const t0=Date.now();let r=null;
  while(true){const s=(Date.now()-t0)/1000;if(fail&&/block|https/.test(fail))break;if(s>=10&&samples.length||s>=25)break;$('msg').textContent=`Stand still. ${Math.max(0,Math.ceil(10-s))} s, ${samples.length} readings.`;geo.getCurrentPosition(got,bad,O);await new Promise(r=>setTimeout(r,1000))}
  const q=samples;samples=null;if(!q.length&&last&&last.at>=t0-3000)q.push(last);$('rec').disabled=false;draw();
  if(!q.length){fail=fail||'No GPS reading came in. Move into the open and try again.';ready();return null}
