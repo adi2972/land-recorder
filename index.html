@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Land point recorder</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Land points"><meta name="apple-mobile-web-app-status-bar-style" content="default"><meta name="theme-color" content="#ffffff">
+<link rel="apple-touch-icon" href="icon.png"><link rel="icon" href="icon.png"><link rel="manifest" href="manifest.webmanifest">
+<style>
+:root{color-scheme:light;--ink:#2a1610;--soft:#6d534a;--line:#e0d2cb;--earth:#a93f24}
+*{box-sizing:border-box;min-width:0}html,body{height:100%}
+body{margin:0;background:#fff;color:var(--ink);font:16px/1.45 -apple-system,system-ui,sans-serif;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
+#top,#bot{padding:10px max(14px,env(safe-area-inset-right)) 10px max(14px,env(safe-area-inset-left))}.row{display:flex;gap:8px;align-items:center}
+button,select{font:inherit;font-size:16px;min-height:44px;padding:8px 12px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink)}button:disabled{opacity:.45}
+:focus-visible{outline:3px solid #1b5c8c;outline-offset:2px}
+#big{font-size:26px;font-weight:650;line-height:1.15;margin-top:8px}#sub,#msg,small{color:var(--soft);font-size:15px}
+#cv{flex:1;min-height:180px;width:100%;touch-action:none;border-block:1px solid var(--line);display:block}
+#bot{padding-bottom:max(12px,env(safe-area-inset-bottom))}#rec{width:100%;min-height:60px;background:var(--earth);color:#fff;border:0;font-size:20px;font-weight:650;margin:8px 0}
+#list{position:fixed;inset:0;background:#fff;overflow:auto;padding:calc(env(safe-area-inset-top) + 12px) 16px 32px;z-index:2}li{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}ol{list-style:none;padding:0}li small{display:block}li button{float:right;margin-left:8px}[hidden]{display:none!important}
+</style></head><body>
+<div id="top"><div class="row"><select id="land" aria-label="Land" style="flex:1"></select><button id="new">New</button><select id="unit" aria-label="Units"><option value="m">Metres</option><option value="ft">Feet</option></select></div>
+<div id="big"></div><div id="sub"></div></div>
+<canvas id="cv" role="img" aria-label="Recorded points and lines"></canvas>
+<div id="bot"><div id="msg" role="status">Waiting for GPS.</div><button id="rec">Record point</button>
+<div class="row" style="flex-wrap:wrap"><button id="undo">Undo</button><button id="close">Close shape</button><button id="check">Check at 1</button><button id="pts">Points</button><button id="fit" hidden>Fit</button></div></div>
+<div id="list" hidden><div class="row"><button id="back">Back</button><button id="share">Export CSV</button><button id="kml">Export KML</button></div><p id="xm" role="status"></p><ol id="ol"></ol></div>
+<script>// Survey maths. Metres, x = east, y = north, bearings clockwise from north.
+const Geo = (() => {
+  const R = Math.PI / 180, TAPE = 0.05, COMPASS = 3;
+  const frame = (la, ln) => {
+    const e2 = 0.00669437999014, a = 6378137, w = 1 - e2 * Math.sin(la * R) ** 2;
+    return { la, ln, ky: a * (1 - e2) / w ** 1.5 * R, kx: a / Math.sqrt(w) * Math.cos(la * R) * R };
+  };
+  const frameOf = plan => { const p = plan.points.find(p => p.m === 'loc'); return p ? frame(p.lat, p.lng) : null; };
+  // Positions of every point. Points only refer to earlier ones. g = optional gaussian noise source.
+  function resolve(plan, g) {
+    const pos = {}, err = {}, f = frameOf(plan), n = s => g ? g() * s : 0;
+    for (const p of plan.points) {
+      if (p.m === 'start') pos[p.id] = { x: 0, y: 0 };
+      else if (p.m === 'loc') { const s = p.acc / 1.515; pos[p.id] = { x: (p.lng - f.ln) * f.kx + n(s), y: (p.lat - f.la) * f.ky + n(s) }; }
+      else if (p.m === 'walk') {
+        const o = pos[p.from]; if (!o) { err[p.id] = 'Its starting point is missing.'; continue; }
+        const d = p.dist + n(TAPE), b = (p.brg + n(COMPASS)) * R;
+        pos[p.id] = { x: o.x + d * Math.sin(b), y: o.y + d * Math.cos(b) };
+      } else {
+        const A = pos[p.a], B = pos[p.b]; if (!A || !B) { err[p.id] = 'One of its two points is missing.'; continue; }
+        const da = p.da + n(TAPE), db = p.db + n(TAPE), d = Math.hypot(B.x - A.x, B.y - A.y);
+        if (d < 0.01) { err[p.id] = 'The two known points are in the same place.'; continue; }
+        const k = (da * da - db * db + d * d) / (2 * d), h2 = da * da - k * k;
+        if (!g && h2 < -0.02 * Math.max(da, 1)) { err[p.id] = 'These two distances cannot meet. Measure them again.'; continue; }
+        const h = Math.sqrt(Math.max(h2, 0)) * (p.side === 'L' ? 1 : -1), ux = (B.x - A.x) / d, uy = (B.y - A.y) / d;
+        pos[p.id] = { x: A.x + k * ux - h * uy, y: A.y + k * uy + h * ux };
+      }
+    }
+    return { pos, err };
+  }
+  const area = q => Math.abs(q.reduce((s, a, i) => { const b = q[(i + 1) % q.length]; return s + (a.x - q[0].x) * (b.y - q[0].y) - (b.x - q[0].x) * (a.y - q[0].y); }, 0)) / 2;
+  const dist = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
+  const bearing = (a, b) => (Math.atan2(b.x - a.x, b.y - a.y) / R + 360) % 360;
+  const sides = (q, closed) => q.map((a, i) => [a, q[(i + 1) % q.length]]).slice(0, closed && q.length > 2 ? q.length : q.length - 1);
+  function crosses(q) {
+    const o = (a, b, c) => Math.sign((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)), s = sides(q, true);
+    for (let i = 0; i < s.length; i++) for (let j = i + 2; j < s.length; j++) {
+      if (i === 0 && j === s.length - 1) continue;
+      const [a, b] = s[i], [c, d] = s[j];
+      if (o(a, b, c) * o(a, b, d) < 0 && o(c, d, a) * o(c, d, b) < 0) return true;
+    }
+    return false;
+  }
+  // Two standard deviations of the area, from 300 repeats with typical measuring errors.
+  function spread(plan, ids) {
+    let s = 7; const r = () => (s = s * 16807 % 2147483647) / 2147483647, g = () => Math.sqrt(-2 * Math.log(r())) * Math.cos(2 * Math.PI * r());
+    const v = [];
+    for (let i = 0; i < 300; i++) { const p = resolve(plan, g).pos, q = ids.map(i => p[i]).filter(Boolean); v.push(area(q)); }
+    const m = v.reduce((a, b) => a + b) / v.length;
+    return 2 * Math.sqrt(v.reduce((a, b) => a + (b - m) ** 2, 0) / v.length);
+  }
+  // "12.97, 77.59" or 12°58'18" N 77°35'40" E
+  function latlng(t) {
+    let m = t.match(/^\s*(-?\d+(?:\.\d+)?)\s*°?\s*([NS])?\s*[, \t]\s*(-?\d+(?:\.\d+)?)\s*°?\s*([EW])?\s*$/i), la, ln;
+    if (m) { la = +m[1] * (/s/i.test(m[2] || '') ? -1 : 1); ln = +m[3] * (/w/i.test(m[4] || '') ? -1 : 1); }
+    else {
+      const d = [...t.matchAll(/(\d+(?:\.\d+)?)\s*°\s*(?:(\d+(?:\.\d+)?)\s*['′’]\s*)?(?:(\d+(?:\.\d+)?)\s*(?:["″”]|'')\s*)?([NSEW])/gi)];
+      if (d.length !== 2) return null;
+      const v = d.map(k => (+k[1] + (+k[2] || 0) / 60 + (+k[3] || 0) / 3600) * (/[sw]/i.test(k[4]) ? -1 : 1));
+      if (!/[ns]/i.test(d[0][4]) || !/[ew]/i.test(d[1][4])) return null;
+      [la, ln] = v;
+    }
+    return Math.abs(la) <= 85 && Math.abs(ln) <= 180 ? [la, ln] : null;
+  }
+  // GPX, KML, or one location a line. Returns [[lat,lng]…]
+  function parseTrace(t) {
+    const out = [];
+    if (/<gpx/i.test(t)) {
+      const tag = ['trkpt', 'rtept', 'wpt'].find(k => t.includes('<' + k));
+      if (tag) for (const m of t.matchAll(new RegExp('<' + tag + '\\b([^>]*)>', 'g'))) {
+        const la = m[1].match(/lat="([^"]+)"/), ln = m[1].match(/lon="([^"]+)"/); if (la && ln) out.push([+la[1], +ln[1]]);
+      }
+    } else if (/<kml/i.test(t)) {
+      const c = [...t.matchAll(/<coordinates>([^<]*)/g)].map(m => m[1].trim().split(/\s+/).map(s => s.split(',').map(Number))).sort((a, b) => b.length - a.length);
+      const use = c.length && c[0].length > 1 ? c[0] : c.flat();
+      use.forEach(k => out.push([k[1], k[0]]));
+    } else t.split(/\n/).forEach(l => { const p = latlng(l); if (p) out.push(p); });
+    return out.filter(p => isFinite(p[0]) && isFinite(p[1]));
+  }
+  // Keep only the corners of a long walked trace.
+  function corners(ll, tol) {
+    if (ll.length < 3) return ll;
+    const f = frame(...ll[0]), q = ll.map(p => ({ x: (p[1] - f.ln) * f.kx, y: (p[0] - f.la) * f.ky })), keep = new Set([0, q.length - 1]), st = [[0, q.length - 1]];
+    while (st.length) {
+      const [i, j] = st.pop(), a = q[i], b = q[j], L = dist(a, b); let w = 0, k = -1;
+      for (let n = i + 1; n < j; n++) {
+        const t = L ? Math.max(0, Math.min(1, ((q[n].x - a.x) * (b.x - a.x) + (q[n].y - a.y) * (b.y - a.y)) / L ** 2)) : 0;
+        const e = Math.hypot(q[n].x - a.x - t * (b.x - a.x), q[n].y - a.y - t * (b.y - a.y)); if (e > w) { w = e; k = n; }
+      }
+      if (w > tol) { keep.add(k); st.push([i, k], [k, j]); }
+    }
+    const r = [...keep].sort((a, b) => a - b);
+    if (r.length > 3 && dist(q[r[0]], q[r.at(-1)]) < tol * 1.5) r.pop();
+    return r.map(i => ll[i]);
+  }
+  const shapePts = (plan, s, pos) => s.pts.map(i => pos[i] && { ...pos[i], id: i, n: plan.points.find(p => p.id === i).n }).filter(Boolean);
+  function dxf(plan) {
+    const { pos } = resolve(plan), o = [0, 'SECTION', 2, 'ENTITIES'], asc = s => s.replace(/[^\x20-\x7e]/g, '?');
+    const all = Object.values(pos), h = Math.max(0.15, Math.hypot(Math.max(...all.map(p => p.x)) - Math.min(...all.map(p => p.x)), Math.max(...all.map(p => p.y)) - Math.min(...all.map(p => p.y))) / 80);
+    for (const s of plan.shapes) {
+      const L = asc(s.name).replace(/[^A-Za-z0-9_-]+/g, '_').toUpperCase() || 'SHAPE', q = shapePts(plan, s, pos);
+      if (q.length > 1 && s.kind !== 'spot') {
+        o.push(0, 'POLYLINE', 8, L, 66, 1, 10, 0, 20, 0, 30, 0, 70, s.kind === 'area' && q.length > 2 ? 1 : 0);
+        q.forEach(p => o.push(0, 'VERTEX', 8, L, 10, p.x.toFixed(4), 20, p.y.toFixed(4), 30, 0)); o.push(0, 'SEQEND', 8, L);
+      }
+      q.forEach(p => o.push(0, 'POINT', 8, L, 10, p.x.toFixed(4), 20, p.y.toFixed(4), 30, 0, 0, 'TEXT', 8, L + '_TEXT', 10, (p.x + h / 2).toFixed(4), 20, (p.y + h / 2).toFixed(4), 30, 0, 40, h.toFixed(3), 1, asc(p.n)));
+    }
+    return o.concat(0, 'ENDSEC', 0, 'EOF').join('\r\n') + '\r\n';
+  }
+  function csv(plan) {
+    const { pos } = resolve(plan), f = frameOf(plan), c = s => { s = String(s); if (/^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+    const out = ['shape,point,east_m,north_m,latitude,longitude,to_next_m,bearing_to_next_deg'];
+    for (const s of plan.shapes) {
+      const q = shapePts(plan, s, pos), sd = s.kind === 'spot' ? [] : sides(q, s.kind === 'area');
+      q.forEach((p, i) => out.push([c(s.name), c(p.n), p.x.toFixed(3), p.y.toFixed(3), f ? (f.la + p.y / f.ky).toFixed(8) : '', f ? (f.ln + p.x / f.kx).toFixed(8) : '', sd[i] ? dist(...sd[i]).toFixed(3) : '', sd[i] ? bearing(...sd[i]).toFixed(1) : ''].join()));
+    }
+    return out.join('\r\n') + '\r\n';
+  }
+  function kml(plan) {
+    const f = frameOf(plan); if (!f) return null;
+    const { pos } = resolve(plan), x = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]), k = p => `${(f.ln + p.x / f.kx).toFixed(8)},${(f.la + p.y / f.ky).toFixed(8)},0`;
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${x(plan.name)}</name>` + plan.shapes.map(s => {
+      const q = shapePts(plan, s, pos); if (!q.length) return '';
+      if (s.kind === 'spot' || q.length < 2) return q.map(p => `<Placemark><name>${x(p.n)}</name><Point><coordinates>${k(p)}</coordinates></Point></Placemark>`).join('');
+      const ring = s.kind === 'area' && q.length > 2, co = `<coordinates>${(ring ? [...q, q[0]] : q).map(k).join(' ')}</coordinates>`;
+      return `<Placemark><name>${x(s.name)}</name>` + (ring ? `<Polygon><outerBoundaryIs><LinearRing>${co}</LinearRing></outerBoundaryIs></Polygon>` : `<LineString>${co}</LineString>`) + '</Placemark>';
+    }).join('') + '</Document></kml>';
+  }
+  return { resolve, area, dist, bearing, sides, crosses, spread, latlng, parseTrace, corners, shapePts, dxf, csv, kml, frameOf };
+})();
+if (typeof module !== 'undefined') module.exports = Geo;
+</script>
+<script>{
+const $=i=>document.getElementById(i),K='land-recorder-v1',num=(n,k=0)=>n.toLocaleString('en-IN',{maximumFractionDigits:k,minimumFractionDigits:k});
+let S={cur:0,unit:'m',lands:[{name:'Land 1',closed:false,pts:[]}]};try{const x=JSON.parse(localStorage.getItem(K));if(x?.lands?.length)S=x}catch{}
+let last=null,samples=null,view=null,fail='';const L=()=>S.lands[S.cur];
+const keep=()=>{try{localStorage.setItem(K,JSON.stringify(S))}catch{$('msg').textContent='This phone is not saving. Export before you close the page.'}};
+const plan=()=>({name:L().name,points:L().pts.map((p,i)=>({id:'p'+i,n:String(i+1),m:'loc',lat:p.lat,lng:p.lng,acc:p.acc})),shapes:[{name:L().name,kind:L().closed?'area':'line',pts:L().pts.map((_,i)=>'p'+i)}]});
+const xy=()=>{const p=plan(),r=Geo.resolve(p).pos;return p.points.map(q=>r[q.id])};
+const len=d=>S.unit==='ft'?num(d/.3048,1)+' ft':num(d,2)+' m',bear=(a,b)=>Geo.bearing(a,b).toFixed(1)+'°';
+const move=(a,b)=>{const e=b.x-a.x,n=b.y-a.y;return `${len(Math.abs(e))} ${e<0?'west':'east'}, ${len(Math.abs(n))} ${n<0?'south':'north'}`};
+function got(p){fail='';last={lat:p.coords.latitude,lng:p.coords.longitude,acc:Math.max(p.coords.accuracy,.01),t:p.timestamp,at:Date.now()};if(samples&&!samples.some(s=>s.t===last.t))samples.push(last);if(!samples)ready()}
+function bad(e){if(e.code===1)fail='Location is blocked. Allow it for this site in Safari, and turn on Precise Location in iPhone Settings, Privacy, Location Services, Safari Websites.';else if(!last)fail='No GPS fix yet. Move into the open.';if(!samples)ready()}
+const ready=()=>{$('msg').textContent=fail||(last?`GPS says it is within ± ${num(last.acc,1)} m here.`:'Waiting for GPS.')};
+const O={enableHighAccuracy:true,maximumAge:0,timeout:15000},geo=navigator.geolocation;
+if(geo&&isSecureContext)geo.watchPosition(got,bad,O);else{fail='This page must be opened from an https address to use GPS.';ready()}
+// Stand still about 10 seconds; average the readings, weighting the better ones more.
+async function fix(){if(samples)return null;samples=[];$('rec').disabled=$('check').disabled=true;const t0=Date.now();let r=null;
+ while(true){const s=(Date.now()-t0)/1000;if(fail&&/block|https/.test(fail))break;if(s>=10&&samples.length||s>=25)break;$('msg').textContent=`Stand still. ${Math.max(0,Math.ceil(10-s))} s, ${samples.length} readings.`;geo.getCurrentPosition(got,bad,O);await new Promise(r=>setTimeout(r,1000))}
+ const q=samples;samples=null;if(!q.length&&last&&last.at>=t0-3000)q.push(last);$('rec').disabled=false;draw();
+ if(!q.length){fail=fail||'No GPS reading came in. Move into the open and try again.';ready();return null}
+ const w=q.map(s=>1/s.acc**2),W=w.reduce((a,b)=>a+b),a=q.map(s=>s.acc).sort((a,b)=>a-b)[q.length>>1];
+ if(a>100){$('msg').textContent='The location is too rough to record. Turn on Precise Location for Safari Websites in iPhone Settings.';return null}
+ r={lat:q.reduce((t,s,i)=>t+s.lat*w[i],0)/W,lng:q.reduce((t,s,i)=>t+s.lng*w[i],0)/W,acc:a,k:q.length,t:Date.now()};return r}
+$('rec').onclick=async()=>{lock();const land=L(),p=await fix();if(!p)return;land.pts.push(p);land.back=null;view=null;keep();draw();$('msg').textContent=`Point ${land.pts.length} recorded: ${p.lat.toFixed(7)}, ${p.lng.toFixed(7)}, ± ${num(p.acc,1)} m.`};
+$('check').onclick=async()=>{const land=L(),p=await fix();if(!p)return;const f=Geo.resolve({points:[{id:'a',m:'loc',lat:land.pts[0].lat,lng:land.pts[0].lng,acc:1},{id:'b',m:'loc',lat:p.lat,lng:p.lng,acc:1}]}).pos,d=Geo.dist(f.a,f.b);$('msg').textContent=`Back at point 1 the GPS is ${len(d)} away from the first recording. Expect about this much error on your other points.`};
+$('undo').onclick=()=>{if(L().closed)L().closed=false;else L().back=L().pts.pop();view=null;keep();draw();$('msg').textContent=L().back?'Last point removed.':'Shape opened again.'};
+$('close').onclick=()=>{L().closed=!L().closed;keep();draw()};
+$('new').onclick=()=>{if(samples)return;S.lands.push({name:'Land '+(S.lands.length+1),closed:false,pts:[]});S.cur=S.lands.length-1;view=null;keep();draw()};
+$('land').onchange=()=>{if(samples){draw();return}S.cur=+$('land').value;view=null;keep();draw()};$('unit').onchange=()=>{S.unit=$('unit').value;keep();draw()};
+let wl;async function lock(){try{if(!wl||wl.released)wl=await navigator.wakeLock.request('screen')}catch{}}
+function draw(){const q=xy(),n=q.length,c=L().closed&&n>2,sd=Geo.sides(q,c),tot=sd.reduce((t,s)=>t+Geo.dist(...s),0);
+ $('land').innerHTML=S.lands.map((l,i)=>`<option value="${i}"${i===S.cur?' selected':''}>${l.name} (${l.pts.length})</option>`).join('');$('unit').value=S.unit;
+ if(c){if(Geo.crosses(q)){$('big').textContent='Lines cross';$('sub').textContent='The area needs points recorded in walking order.'}else{const a=Geo.area(q),e=Geo.spread(plan(),plan().shapes[0].pts);$('big').textContent=S.unit==='ft'?num(a/.09290304)+' sq ft':num(a)+' m²';$('sub').textContent=`${num(a/4046.8564,3)} acre, likely within ± ${num(100*e/a,e/a<.1?1:0)}%. Perimeter ${len(tot)}, ${n} points.`}}
+ else if(n>1){const [a,b]=[q[n-2],q[n-1]];$('big').textContent=`${n-1} to ${n}: ${len(Geo.dist(a,b))}`;$('sub').textContent=`${move(a,b)}, direction ${bear(a,b)}. Total ${len(tot)}.`}
+ else{$('big').textContent=n?'1 point':'No points yet';$('sub').textContent=n?'Walk to the next corner and record it.':'Stand at the first corner and record it.'}
+ $('undo').disabled=!n||!!samples;$('close').disabled=n<3;$('close').textContent=c?'Open shape':'Close shape';$('check').disabled=!n||!!samples;$('fit').hidden=!view;paint(q,c)}
+function paint(q,c){const cv=$('cv'),W=cv.clientWidth,H=cv.clientHeight,D=devicePixelRatio||1;cv.width=W*D;cv.height=H*D;const g=cv.getContext('2d');g.scale(D,D);if(!q.length)return;
+ const xs=q.map(p=>p.x),ys=q.map(p=>p.y),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+ const v=view||(fitv={k:Math.min((W-90)/Math.max(x1-x0,2),(H-80)/Math.max(y1-y0,2),30),x:(x0+x1)/2,y:(y0+y1)/2}),X=p=>W/2+(p.x-v.x)*v.k,Y=p=>H/2-(p.y-v.y)*v.k;
+ g.lineJoin='round';g.lineWidth=2.5;g.strokeStyle='#a93f24';g.beginPath();q.forEach((p,i)=>g[i?'lineTo':'moveTo'](X(p),Y(p)));if(c){g.closePath();g.fillStyle='#f8e3d8';g.fill()}g.stroke();
+ g.textAlign='center';g.textBaseline='middle';const used=[],put=(t,x,y,f,col)=>{g.font=f;const w=g.measureText(t).width/2+3;if(used.some(u=>Math.abs(u[0]-x)<u[2]+w&&Math.abs(u[1]-y)<17))return;used.push([x,y,w]);g.lineWidth=4;g.strokeStyle='#fff';g.strokeText(t,x,y);g.fillStyle=col;g.fillText(t,x,y)};
+ q.forEach((p,i)=>{g.beginPath();g.arc(X(p),Y(p),i===q.length-1?6:4,0,7);g.fillStyle=i===q.length-1?'#1b5c8c':'#a93f24';g.fill()});
+ [q.length-1,0,...q.keys()].forEach((i,j)=>{if(j>1&&(i===0||i===q.length-1))return;put(String(i+1),X(q[i]),Y(q[i])-14,'600 14px system-ui','#a93f24')});
+ Geo.sides(q,c).forEach(([a,b])=>{if(Math.hypot(X(a)-X(b),Y(a)-Y(b))>54)put(len(Geo.dist(a,b)),(X(a)+X(b))/2,(Y(a)+Y(b))/2,'14px system-ui','#2a1610')})}
+// drag to move, pinch or scroll to zoom
+let fitv;const P=new Map(),cv=$('cv'),base=()=>view||(view={...fitv}),zoom=(f,x,y)=>{const v=base(),px=x-cv.clientWidth/2,py=cv.clientHeight/2-y,wx=v.x+px/v.k,wy=v.y+py/v.k;v.k=Math.max(.01,Math.min(400,v.k*f));v.x=wx-px/v.k;v.y=wy-py/v.k};
+const again=()=>{$('fit').hidden=!view;paint(xy(),L().closed&&L().pts.length>2)};
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);P.set(e.pointerId,[e.offsetX,e.offsetY])};
+cv.onpointermove=e=>{const o=P.get(e.pointerId);if(!o||!L().pts.length)return;const n=[e.offsetX,e.offsetY],other=[...P].find(p=>p[0]!==e.pointerId)?.[1];if(other){const d=p=>Math.hypot(p[0]-other[0],p[1]-other[1])||1;zoom(d(n)/d(o),other[0],other[1])}else{if(Math.hypot(n[0]-o[0],n[1]-o[1])<3)return;const v=base();v.x-=(n[0]-o[0])/v.k;v.y+=(n[1]-o[1])/v.k}P.set(e.pointerId,n);again()};
+cv.onpointerup=cv.onpointercancel=e=>P.delete(e.pointerId);cv.addEventListener('wheel',e=>{e.preventDefault();if(L().pts.length){zoom(Math.exp(-e.deltaY/400),e.offsetX,e.offsetY);again()}},{passive:false});$('fit').onclick=()=>{view=null;draw()};
+function rows(){const q=xy(),c=L().closed&&q.length>2,sd=Geo.sides(q,c);$('ol').innerHTML=L().pts.map((p,i)=>`<li><button data-i="${i}">Remove</button><b>${i+1}</b> ${p.lat.toFixed(7)}, ${p.lng.toFixed(7)}<small>± ${num(p.acc,1)} m, ${p.k} readings</small>${sd[i]?`<small>To ${(i+1)%q.length+1}: ${len(Geo.dist(...sd[i]))}, ${bear(...sd[i])} (${move(...sd[i])})</small>`:''}</li>`).join('')||'<li>No points yet.</li>'}
+$('pts').onclick=()=>{rows();$('xm').textContent='';$('list').hidden=false};$('back').onclick=()=>{$('list').hidden=true;draw()};
+let arm=-1;$('ol').onclick=e=>{const i=e.target.dataset?.i;if(i==null)return;if(arm!==i){arm=i;e.target.textContent='Tap again';return}arm=-1;L().pts.splice(+i,1);if(L().pts.length<3)L().closed=false;view=null;keep();rows()};
+function csv(){const q=xy(),sd=Geo.sides(q,L().closed&&q.length>2);return 'point,latitude,longitude,accuracy_m,readings,recorded_at,east_m,north_m,to_next_m,east_to_next_m,north_to_next_m,bearing_to_next_deg\r\n'+L().pts.map((p,i)=>[i+1,p.lat.toFixed(8),p.lng.toFixed(8),p.acc.toFixed(1),p.k,new Date(p.t).toISOString(),q[i].x.toFixed(3),q[i].y.toFixed(3),...(sd[i]?[Geo.dist(...sd[i]).toFixed(3),(sd[i][1].x-sd[i][0].x).toFixed(3),(sd[i][1].y-sd[i][0].y).toFixed(3),Geo.bearing(...sd[i]).toFixed(1)]:['','','',''])].join()).join('\r\n')+'\r\n'}
+async function out(t,ext,type){if(!t||!L().pts.length){$('xm').textContent='Record a point first.';return}const f=new File([t],L().name+'.'+ext,{type});try{if(navigator.canShare?.({files:[f]}))await navigator.share({files:[f]});else{const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}}catch(e){if(e.name!=='AbortError')$('xm').textContent='The file could not be exported.'}}
+$('share').onclick=()=>out(csv(),'csv','text/csv');$('kml').onclick=()=>out(L().pts.length&&Geo.kml(plan()),'kml','application/vnd.google-earth.kml+xml');
+const ro=new ResizeObserver(()=>paint(xy(),L().closed&&L().pts.length>2));draw();ro.observe(cv);
+navigator.serviceWorker?.register('sw.js').catch(()=>{});
+}</script></body></html>
